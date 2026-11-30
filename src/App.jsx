@@ -36,7 +36,7 @@ const supabaseConfigured =
 // ═══════════════════════════════════════════════════════════════════
 // VERSION
 // ═══════════════════════════════════════════════════════════════════
-const APP_VERSION = 'v3.40';
+const APP_VERSION = 'v3.41';
 
 // ═══════════════════════════════════════════════════════════════════
 // PWA / RESPONSIVE HELPERS (PR-1)
@@ -2124,6 +2124,13 @@ export default function App() {
   const [versionBlocked, setVersionBlocked] = useState(false);
   const [saveMsg, setSaveMsg] = useState('');
   const [saving, setSaving] = useState(false);
+  // #81 (v3.41) — Avances en redacción y toggle "¿hubo avance?" subidos desde
+  // FormView a App: (1) el Guardar del header puede incluir el texto tipeado aunque
+  // no se haya apretado "Agregar avance" (antes se perdía en silencio) y (2) no se
+  // pierden al cambiar de solapa (FormView se desmonta). Indexados por posición de OT.
+  const [timelineDraft, setTimelineDraft] = useState({});
+  const [avanceToggle, setAvanceToggle] = useState({});
+  const draftTurnKeyRef = useRef(null);
   const [connError, setConnError] = useState('');
 
   // V2.5 — Estado para el modal de confirmación al guardar con OTs/preventivos vacíos.
@@ -2229,6 +2236,49 @@ export default function App() {
     if (`${originalReport.date}-${originalReport.shift}` !== `${report.date}-${report.shift}`) return false;
     return reportsEqual(report, originalReport);
   }, [report, originalReport]);
+
+  // #81 (v3.41) — Los avances en redacción y el toggle se indexan por posición de
+  // OT dentro del turno: al cambiar de turno (por cualquier camino: selector,
+  // Dashboard, Limpiar…) se descartan para que no queden pegados a otra OT.
+  useEffect(() => {
+    const key = `${report.date}-${report.shift}`;
+    if (draftTurnKeyRef.current === null) { draftTurnKeyRef.current = key; return; }
+    if (draftTurnKeyRef.current === key) return;
+    draftTurnKeyRef.current = key;
+    setTimelineDraft({});
+    setAvanceToggle({});
+  }, [report.date, report.shift]);
+
+  // #81 (v3.41) — ¿Hay avances tipeados que todavía no entraron al reporte?
+  const hasPendingAvances = useMemo(
+    () => Object.values(timelineDraft || {}).some(t => (t || '').trim().length > 0),
+    [timelineDraft]
+  );
+  // #81 (v3.41) — Estado de guardado que se muestra junto al botón Guardar:
+  //   'saved'   → el form coincide con lo último guardado de este turno
+  //   'unsaved' → hay trabajo del usuario (o avances tipeados) sin guardar
+  //   null      → turno nuevo sin trabajo propio (solo carry-over): no se muestra nada
+  const saveState = useMemo(() => {
+    if (hasPendingAvances) return 'unsaved';
+    if (activeReportSaved) return 'saved';
+    return hasUserWork(report) ? 'unsaved' : null;
+  }, [hasPendingAvances, activeReportSaved, report]);
+
+  // #81 (v3.41) — Tipo de mensaje de guardado, para decidir dónde y cómo se muestra.
+  const saveMsgKind = !saveMsg ? null
+    : saveMsg.startsWith('Error') ? 'error'
+    : saveMsg.startsWith('No se guardó') ? 'warn'
+    : saveMsg.startsWith('✓') ? 'ok'
+    : 'info';
+
+  // #81 (v3.41) — Aviso del navegador al cerrar/recargar con cambios sin guardar.
+  // El texto lo pone el navegador (no se puede personalizar).
+  useEffect(() => {
+    if (saveState !== 'unsaved') return;
+    const onBeforeUnload = (e) => { e.preventDefault(); e.returnValue = ''; };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [saveState]);
 
   // BACKLOG #50 (v3.26) — Sonda de pendientes de Extras.
   // try/catch PROPIO y separado del de `refresh`: un fallo acá no debe setear
@@ -2492,7 +2542,7 @@ export default function App() {
       corrective: (r.corrective || []).filter((_, i) => !emptyCorrIdx.includes(i)),
       preventive: (r.preventive || []).filter((_, i) => !emptyPrevIdx.includes(i))
     };
-    return { emptyCorr: emptyCorrIdx.length, emptyPrev: emptyPrevIdx.length, cleanedReport };
+    return { emptyCorr: emptyCorrIdx.length, emptyPrev: emptyPrevIdx.length, cleanedReport, emptyCorrIdx };
   };
 
   // Ejecuta el guardado real (sin modal). Se llama directo si no hay vacíos,
@@ -2659,6 +2709,39 @@ export default function App() {
     });
     return result;
   };
+  // #81 (v3.41) — Presentación de un error de validación (mensaje + OTs marcadas +
+  // scroll), extraída de doSaveReport para reusarla en saveReport (validación previa
+  // al modal de filas vacías). Mismo comportamiento que antes.
+  const presentValidationError = (reportToSave, validationResult) => {
+    setSaveMsg(`Error: ${validationResult.message}`);
+    // v3.16 — Marcar OTs con error y determinar tipo para resaltar sección de avance
+    setOtErrorIndices(validationResult.errorIndices);
+    const isAvanceError = validationResult.message.includes('Estado de avance');
+    const isTecnicoError = validationResult.message.includes('sin técnico');
+    setOtErrorType(isAvanceError ? 'avance' : isTecnicoError ? 'tecnico' : 'otro');
+    // v3.16 — Scroll a la primera OT con error (si hay alguna)
+    if (validationResult.errorIndices.size > 0) {
+      const firstIdx = Math.min(...validationResult.errorIndices);
+      const corrective = reportToSave.corrective || [];
+      const firstOt = corrective[firstIdx];
+      const elementId = firstOt
+        ? `form-ot-${firstOt.ot || `idx-${firstIdx}`}`
+        : `form-ot-idx-${firstIdx}`;
+      setTimeout(() => {
+        const el = document.getElementById(elementId);
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 80);
+    } else if (validationResult.message.startsWith('Resumen de preventivos')) {
+      // v3.16 (A) — Error del Resumen de Preventivos (regla 5). No tiene índice de
+      // OT; el bloque ya tiene feedback visual propio (borde rojo + cartel), solo
+      // le faltaba que la pantalla llevara al usuario hasta ahí.
+      setTimeout(() => {
+        const el = document.getElementById('form-preventivos');
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 80);
+    }
+  };
+
   const doSaveReport = async (reportToSave, overwriteConfirmed = false, concurrencyConfirmed = false) => {
     if (!reportToSave.date || !reportToSave.shift) { setSaveMsg('Falta fecha o turno'); return; }
     // #9 (v3.14) — Bloqueo duro: un no-admin NO puede guardar reportes anteriores a ayer.
@@ -2681,33 +2764,7 @@ export default function App() {
     }
     const validationResult = validateReport(reportToSave);
     if (validationResult.message) {
-      setSaveMsg(`Error: ${validationResult.message}`);
-      // v3.16 — Marcar OTs con error y determinar tipo para resaltar sección de avance
-      setOtErrorIndices(validationResult.errorIndices);
-      const isAvanceError = validationResult.message.includes('Estado de avance');
-      const isTecnicoError = validationResult.message.includes('sin técnico');
-      setOtErrorType(isAvanceError ? 'avance' : isTecnicoError ? 'tecnico' : 'otro');
-      // v3.16 — Scroll a la primera OT con error (si hay alguna)
-      if (validationResult.errorIndices.size > 0) {
-        const firstIdx = Math.min(...validationResult.errorIndices);
-        const corrective = reportToSave.corrective || [];
-        const firstOt = corrective[firstIdx];
-        const elementId = firstOt
-          ? `form-ot-${firstOt.ot || `idx-${firstIdx}`}`
-          : `form-ot-idx-${firstIdx}`;
-        setTimeout(() => {
-          const el = document.getElementById(elementId);
-          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }, 80);
-      } else if (validationResult.message.startsWith('Resumen de preventivos')) {
-        // v3.16 (A) — Error del Resumen de Preventivos (regla 5). No tiene índice de
-        // OT; el bloque ya tiene feedback visual propio (borde rojo + cartel), solo
-        // le faltaba que la pantalla llevara al usuario hasta ahí.
-        setTimeout(() => {
-          const el = document.getElementById('form-preventivos');
-          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }, 80);
-      }
+      presentValidationError(reportToSave, validationResult);
       return;
     }
     // Validación OK: limpiar errores previos
@@ -3164,13 +3221,54 @@ export default function App() {
     // v3.16 — Limpiar errores anteriores al iniciar un nuevo intento de guardado
     setOtErrorIndices(new Set());
     setOtErrorType('');
-    // V2.5 — Antes de validar, detectar entradas vacías y abrir modal si las hay
-    const detection = detectEmptyEntries(report);
+    // #81 (v3.41) — Avances tipeados sin apretar "Agregar avance": se incorporan al
+    // reporte antes de guardar (antes quedaban en pantalla y no se guardaban nunca).
+    // Misma forma de entrada que addTimelineEntry. Pasan al reporte en memoria aunque
+    // el guardado falle después, así el texto no se pierde.
+    let toSave = report;
+    if (hasPendingAvances) {
+      const shiftKey = `${report.date}-${report.shift}`;
+      toSave = {
+        ...report,
+        corrective: (report.corrective || []).map((x, j) => {
+          const text = (timelineDraft[j] || '').trim();
+          if (!text) return x;
+          return {
+            ...x,
+            timeline: [...(x.timeline || []), {
+              id: generateTimelineId(),
+              shiftKey,
+              date: report.date,
+              shift: report.shift,
+              author: report.responsable || '',
+              text,
+              timestamp: new Date().toISOString()
+            }],
+            lastModifiedInShift: shiftKey
+          };
+        })
+      };
+      setReport(toSave);
+      setTimelineDraft({});
+    }
+    // V2.5 — Detectar entradas vacías y abrir modal si las hay.
+    // #81 (v3.41) — Pero ANTES validar el reporte sin las vacías: si la validación
+    // va a frenar igual, se muestra el error ahora y no se hace confirmar un
+    // "guardar" que después no guarda.
+    const detection = detectEmptyEntries(toSave);
     if (detection) {
+      const pre = validateReport(detection.cleanedReport);
+      if (pre.message) {
+        // Índices del reporte limpio → índices del form (que todavía tiene las vacías)
+        const keep = (toSave.corrective || []).map((_, i) => i).filter(i => !detection.emptyCorrIdx.includes(i));
+        const mapped = new Set([...pre.errorIndices].map(k => keep[k]).filter(k => k !== undefined));
+        presentValidationError(toSave, { message: pre.message, errorIndices: mapped });
+        return;
+      }
       setEmptyConfirm(detection);
       return;
     }
-    await doSaveReport(report);
+    await doSaveReport(toSave);
   };
 
   // V2.5 — Handlers del modal
@@ -4036,9 +4134,22 @@ export default function App() {
                 dentro de FormView (Limpiar fue el detonante del incidente 21/05). */}
             {tab === 'form' && (
               <div className="flex items-center gap-2 md:gap-3 pl-2 md:pl-4 md:border-l md:border-white/10">
-                {saveMsg && (
-                  <span className={`hidden md:inline text-xs font-medium max-w-[180px] truncate ${saveMsg.startsWith('Error') ? 'text-red-300' : saveMsg.startsWith('✓') ? 'text-emerald-300' : 'text-slate-300'}`}>
+                {/* #81 (v3.41) — En el header quedan solo los mensajes cortos de progreso/éxito
+                    (desktop). Errores y avisos van a la franja de abajo, a texto completo. */}
+                {saveMsg && saveMsgKind !== 'error' && saveMsgKind !== 'warn' && (
+                  <span className={`hidden md:inline text-xs font-medium max-w-[180px] truncate ${saveMsgKind === 'ok' ? 'text-emerald-300' : 'text-slate-300'}`}>
                     {saveMsg}
+                  </span>
+                )}
+                {/* #81 (v3.41) — Estado de guardado del turno abierto */}
+                {!saveMsg && saveState === 'unsaved' && (
+                  <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-amber-400/15 text-amber-200 text-xs font-semibold whitespace-nowrap" title="Hay cambios en pantalla que todavía no están guardados en la base">
+                    <span className="w-2 h-2 rounded-full bg-amber-400" />Sin guardar
+                  </span>
+                )}
+                {!saveMsg && saveState === 'saved' && (
+                  <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-emerald-300 text-xs font-semibold whitespace-nowrap" title="Lo que ves es lo que está guardado en la base">
+                    <CheckCircle2 className="w-3.5 h-3.5" />Guardado
                   </span>
                 )}
                 {/* #9 (v3.14) — el botón Guardar se oculta si el reporte es read-only para
@@ -4054,6 +4165,23 @@ export default function App() {
             )}
           </div>
         </div>
+        {/* #81 (v3.41, BACKLOG #75) — Franja de mensajes de guardado a texto completo.
+            Errores (rojo) y avisos (ámbar) en todos los tamaños, sin autoocultarse
+            (se cierran con la X o con el próximo intento). Progreso/éxito solo en
+            móvil, donde el header no tiene lugar para mostrarlos. */}
+        {tab === 'form' && saveMsg && (
+          <div className={`${saveMsgKind === 'error' ? 'bg-red-600 text-white' : saveMsgKind === 'warn' ? 'bg-amber-400 text-slate-900' : saveMsgKind === 'ok' ? 'bg-emerald-600 text-white md:hidden' : 'bg-slate-700 text-white md:hidden'}`}>
+            <div className="max-w-[1600px] mx-auto px-4 md:px-6 py-2 flex items-start gap-2 text-sm font-medium">
+              {(saveMsgKind === 'error' || saveMsgKind === 'warn') && <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />}
+              <span className="flex-1 leading-snug">{saveMsg}</span>
+              {(saveMsgKind === 'error' || saveMsgKind === 'warn') && (
+                <button onClick={() => setSaveMsg('')} className="flex-shrink-0 p-0.5 rounded hover:bg-black/10" title="Cerrar aviso">
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
         <div className="max-w-[1600px] mx-auto px-6">
           <nav className="flex gap-1 overflow-x-auto">
             {[
@@ -4105,6 +4233,10 @@ export default function App() {
           otErrorIndices={otErrorIndices}
           otErrorType={otErrorType}
           onClearOtErrors={() => { setOtErrorIndices(new Set()); setOtErrorType(''); }}
+          timelineDraft={timelineDraft}
+          setTimelineDraft={setTimelineDraft}
+          avanceToggle={avanceToggle}
+          setAvanceToggle={setAvanceToggle}
         />}
         {!loading && tab === 'dashboard' && <DashboardView
           report={dashboardOverride || report}
@@ -7333,7 +7465,7 @@ function PropagationModal({ diffs, affectedReports, onConfirm, onCancel }) {
 //   - Planta de Efluentes y Caldera con schema nuevo (PTEL + Caldera + Ablandadores)
 //   - Resumen Preventivos del Turno al final del formulario
 // ═══════════════════════════════════════════════════════════════════
-function FormView({ report, setReport, onSave, saveMsg, setSaveMsg, saving, history, adminMode, originalReport, setOriginalReport, onDeleteReport, otErrorIndices = new Set(), otErrorType = '', onClearOtErrors }) {
+function FormView({ report, setReport, onSave, saveMsg, setSaveMsg, saving, history, adminMode, originalReport, setOriginalReport, onDeleteReport, otErrorIndices = new Set(), otErrorType = '', onClearOtErrors, timelineDraft, setTimelineDraft, avanceToggle, setAvanceToggle }) {
   // #9 (v3.14) — read-only para no-admin si el reporte es anterior a ayer (corrección
   // retroactiva del pasado = solo admin). Hoy/ayer editable (turno en curso, cruce de
   // medianoche del Noche cubierto). Se aplica como fieldset disabled (deshabilita todos
@@ -7378,13 +7510,13 @@ function FormView({ report, setReport, onSave, saveMsg, setSaveMsg, saving, hist
   // - Las entradas anteriores son read-only (no se pueden editar ni borrar)
   // - V2.6 — En modo admin, las entradas son editables y eliminables
   // - timelineDraft mantiene el texto en redacción por índice de OT
-  const [timelineDraft, setTimelineDraft] = useState({});
+  //   (#81, v3.41: vive en App y llega por props)
   // #avance (v3.9) — Toggle "¿hubo avance este turno?" por OT (índice).
   // Solo aplica a OTs heredadas que NO requieren avance obligatorio (En Curso → En Curso).
   // true = sí hubo avance (habilita el campo de carga); ausente/false = no (default).
   // Si la OT requiere avance obligatorio (cambio de estado / cierre), el toggle no
   // aplica: el campo se muestra y se exige igual que antes.
-  const [avanceToggle, setAvanceToggle] = useState({});
+  // (#81, v3.41: avanceToggle también vive en App y llega por props)
   // PR-2 (v3.20) — breakpoint desktop (lg=1024px) para el layout emparejado.
   const isDesktop = useMediaQuery('(min-width: 1024px)');
   // V2.6 — Edición inline de entradas existentes (solo admin)
@@ -7421,11 +7553,9 @@ function FormView({ report, setReport, onSave, saveMsg, setSaveMsg, saving, hist
   // #avance (v3.9) — Al cambiar de reporte (fecha/turno), resetear el toggle de
   // avance y los borradores en redacción, para que no queden "pegados" por índice
   // de OT entre un reporte y otro (los índices se reusan).
-  useEffect(() => {
-    setAvanceToggle({});
-    setTimelineDraft({});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [report.date, report.shift]);
+  // #81 (v3.41) — El reset de timelineDraft/avanceToggle al cambiar de turno se
+  // movió a App (vive ahí y App no se desmonta): resetear acá, al montar, borraría
+  // lo tipeado al volver de otra solapa.
 
   const [loadInfo, setLoadInfo] = useState('');
   const initialPendingApplied = useRef(false);
@@ -7743,7 +7873,9 @@ function FormView({ report, setReport, onSave, saveMsg, setSaveMsg, saving, hist
   // avanceToggle, addTimelineEntry, id form-ot-* siguen usando ese índice).
   const renderOTCard = (c, i) => {
             // V2.5 — Técnico obligatorio en cualquier estado (no solo "Realizada")
-            const missingTech = (!c.technicians || c.technicians.length === 0);
+            // #81 (v3.41) — Coherente con la validación (#35, v3.17): "Sin Iniciar" sin
+            // técnico es válido, así que no se pinta de rojo ni muestra el aviso.
+            const missingTech = (!c.technicians || c.technicians.length === 0) && c.state !== 'Sin Iniciar';
             // V2.4 — Determinar si la OT es nueva (creada en este turno).
             // Solo se usa para el flag de error de formato: la validación de
             // formato (regla 4) aplica únicamente a OTs creadas en este turno,
@@ -7807,13 +7939,17 @@ function FormView({ report, setReport, onSave, saveMsg, setSaveMsg, saving, hist
                     <MultiSelect options={teamOptionsForOT(c)} value={c.technicians}
                       onChange={vals => updateCorrectiveItem(i, { technicians: vals })}
                       placeholder="Seleccionar técnico/s o encargado/s…" />
+                    {/* #81 (v3.41) — Sin equipo cargado solo aparecen los encargados */}
+                    {(report.team || []).length === 0 && (
+                      <div className="text-[11px] text-slate-500 mt-1">Para elegir técnicos, cargá primero el Equipo del Turno (arriba).</div>
+                    )}
                   </Field>
                   {/* V2.0: BOTÓN ELIMINAR REMOVIDO; V2.6: re-agregado solo en modo admin (arriba derecha) */}
                 </div>
                 {missingTech && (
                   <div className="text-[11px] text-red-700 mb-1 inline-flex items-center gap-1">
                     <AlertTriangle className="w-3 h-3" />
-                    Todas las OTs deben tener al menos un técnico asignado
+                    Las OTs En Curso o Realizadas tienen que tener al menos un técnico asignado
                   </div>
                 )}
                 {otHasError && (
@@ -8009,9 +8145,13 @@ function FormView({ report, setReport, onSave, saveMsg, setSaveMsg, saving, hist
                             disabled={!timelineDraft[i] || timelineDraft[i].trim().length === 0}
                             className={`${buttonCls} bg-amber-100 text-amber-700 hover:bg-amber-200 disabled:opacity-40 disabled:cursor-not-allowed self-start`}
                           >
-                            <Plus className="w-4 h-4" />Guardar avance
+                            <Plus className="w-4 h-4" />Agregar avance
                           </button>
                         </div>
+                      )}
+                      {/* #81 (v3.41) — Aclara que el texto tipeado se guarda igual con el Guardar general */}
+                      {mostrarCampoCarga && timelineDraft[i] && timelineDraft[i].trim().length > 0 && (
+                        <div className="text-[11px] text-slate-500 mt-1">Se agrega al apretar "Agregar avance" o, si no, al guardar el reporte.</div>
                       )}
                     </div>
                   );
@@ -8125,16 +8265,19 @@ function FormView({ report, setReport, onSave, saveMsg, setSaveMsg, saving, hist
         <div className="space-y-2">
           {report.comments.map((c, i) => (
             <div key={i} className={`grid grid-cols-12 gap-2 items-start p-2 rounded-lg ${c.priority === 'Urgente' ? 'bg-red-50 border border-red-200' : ''}`}>
-              <textarea rows={2} className={`${inputCls} col-span-9 ${c.priority === 'Urgente' ? 'border-red-300 focus:ring-red-300' : ''}`}
+              {/* #81 (v3.41) — En pantallas angostas (y en la tarjeta de media columna) el
+                  texto ocupa todo el ancho y prioridad + borrar van abajo; antes la
+                  prioridad quedaba en ~50 px y no se leía. */}
+              <textarea rows={2} className={`${inputCls} col-span-12 xl:col-span-9 ${c.priority === 'Urgente' ? 'border-red-300 focus:ring-red-300' : ''}`}
                 placeholder="Comentario…" value={c.text}
                 onChange={e => updateList('comments', l => l.map((x, j) => j === i ? { ...x, text: e.target.value } : x))} />
-              <select className={`${inputCls} col-span-2 font-semibold ${c.priority === 'Urgente' ? 'text-red-600 border-red-300' : 'text-slate-600'}`}
+              <select className={`${inputCls} col-span-10 xl:col-span-2 font-semibold ${c.priority === 'Urgente' ? 'text-red-600 border-red-300' : 'text-slate-600'}`}
                 value={c.priority}
                 onChange={e => updateList('comments', l => l.map((x, j) => j === i ? { ...x, priority: e.target.value } : x))}>
                 {PRIORIDADES.map(p => <option key={p}>{p}</option>)}
               </select>
               <button onClick={() => updateList('comments', l => l.filter((_, j) => j !== i))}
-                className="col-span-1 inline-flex items-center justify-center text-red-500 hover:text-red-700 hover:bg-red-50 rounded p-2 transition self-center">
+                className="col-span-2 xl:col-span-1 inline-flex items-center justify-center text-red-500 hover:text-red-700 hover:bg-red-50 rounded p-2 transition self-center">
                 <Trash2 className="w-4 h-4" />
               </button>
             </div>
@@ -8153,12 +8296,12 @@ function FormView({ report, setReport, onSave, saveMsg, setSaveMsg, saving, hist
           <div className="space-y-2">
             {report.servicios.proveedores.map((p, i) => (
               <div key={i} className="grid grid-cols-12 gap-2">
-                <input className={`${inputCls} col-span-3`} placeholder="Proveedor" value={p.provider}
+                <input className={`${inputCls} col-span-12 sm:col-span-4`} placeholder="Proveedor" value={p.provider}
                   onChange={e => updateServicios({ proveedores: report.servicios.proveedores.map((x, j) => j === i ? { ...x, provider: e.target.value } : x) })} />
-                <input className={`${inputCls} col-span-8`} placeholder="Tarea realizada" value={p.task}
+                <input className={`${inputCls} col-span-10 sm:col-span-7`} placeholder="Tarea realizada" value={p.task}
                   onChange={e => updateServicios({ proveedores: report.servicios.proveedores.map((x, j) => j === i ? { ...x, task: e.target.value } : x) })} />
                 <button onClick={() => updateServicios({ proveedores: report.servicios.proveedores.filter((_, j) => j !== i) })}
-                  className="col-span-1 inline-flex items-center justify-center text-red-500 hover:text-red-700 hover:bg-red-50 rounded p-2 transition">
+                  className="col-span-2 sm:col-span-1 inline-flex items-center justify-center text-red-500 hover:text-red-700 hover:bg-red-50 rounded p-2 transition">
                   <Trash2 className="w-4 h-4" />
                 </button>
               </div>
@@ -8437,10 +8580,11 @@ function FormView({ report, setReport, onSave, saveMsg, setSaveMsg, saving, hist
           </button>
         </div>
 
-        {/* V2.5 — Banner permanente sobre OTs heredadas */}
-        <div className="mb-4 flex items-start gap-2 px-3 py-2.5 bg-red-50 border border-red-200 rounded-lg">
-          <AlertTriangle className="w-4 h-4 text-red-600 flex-shrink-0 mt-0.5" />
-          <div className="text-[13px] text-red-700 leading-snug">
+        {/* V2.5 — Banner permanente sobre OTs heredadas.
+            #81 (v3.41) — de rojo a gris: es una instrucción, no un error. */}
+        <div className="mb-4 flex items-start gap-2 px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-lg">
+          <AlertTriangle className="w-4 h-4 text-slate-500 flex-shrink-0 mt-0.5" />
+          <div className="text-[13px] text-slate-600 leading-snug">
             Para las OTs de turnos previos que aún no están cerradas, actualizá el "Estado de avance" sólo si hay novedades.
           </div>
         </div>
