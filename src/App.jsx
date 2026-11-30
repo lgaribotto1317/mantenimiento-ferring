@@ -3221,6 +3221,7 @@ export default function App() {
     // v3.16 — Limpiar errores anteriores al iniciar un nuevo intento de guardado
     setOtErrorIndices(new Set());
     setOtErrorType('');
+    setSaveMsg('');  // #81 (v3.41) — que el error viejo no quede visible detrás del modal de vacías
     // #81 (v3.41) — Avances tipeados sin apretar "Agregar avance": se incorporan al
     // reporte antes de guardar (antes quedaban en pantalla y no se guardaban nunca).
     // Misma forma de entrada que addTimelineEntry. Pasan al reporte en memoria aunque
@@ -7939,10 +7940,6 @@ function FormView({ report, setReport, onSave, saveMsg, setSaveMsg, saving, hist
                     <MultiSelect options={teamOptionsForOT(c)} value={c.technicians}
                       onChange={vals => updateCorrectiveItem(i, { technicians: vals })}
                       placeholder="Seleccionar técnico/s o encargado/s…" />
-                    {/* #81 (v3.41) — Sin equipo cargado solo aparecen los encargados */}
-                    {(report.team || []).length === 0 && (
-                      <div className="text-[11px] text-slate-500 mt-1">Para elegir técnicos, cargá primero el Equipo del Turno (arriba).</div>
-                    )}
                   </Field>
                   {/* V2.0: BOTÓN ELIMINAR REMOVIDO; V2.6: re-agregado solo en modo admin (arriba derecha) */}
                 </div>
@@ -8580,6 +8577,13 @@ function FormView({ report, setReport, onSave, saveMsg, setSaveMsg, saving, hist
           </button>
         </div>
 
+        {/* #81 (v3.41) — Sin equipo cargado, el selector de técnicos de cada OT solo
+            ofrece a los encargados: se avisa una vez para toda la sección. */}
+        {(report.team || []).length === 0 && (
+          <div className="mb-3 text-[13px] text-slate-600 px-3 py-2 bg-sky-50 border border-sky-200 rounded-lg">
+            Para poder elegir técnicos en las OTs, cargá primero el <strong>Equipo del Turno</strong> (arriba). Mientras tanto solo aparecen los encargados.
+          </div>
+        )}
         {/* V2.5 — Banner permanente sobre OTs heredadas.
             #81 (v3.41) — de rojo a gris: es una instrucción, no un error. */}
         <div className="mb-4 flex items-start gap-2 px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-lg">
