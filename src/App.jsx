@@ -36,7 +36,7 @@ const supabaseConfigured =
 // ═══════════════════════════════════════════════════════════════════
 // VERSION
 // ═══════════════════════════════════════════════════════════════════
-const APP_VERSION = 'v3.39';
+const APP_VERSION = 'v3.40';
 
 // ═══════════════════════════════════════════════════════════════════
 // PWA / RESPONSIVE HELPERS (PR-1)
@@ -1393,8 +1393,56 @@ const storage = {
     }
   },
 
-  async save(report) {
+  // #80 (v3.40) — Guardado CONDICIONADO en el servidor (cierra el TOCTOU del lock de #22).
+  //   expected === undefined → comportamiento legacy: UPSERT incondicional (no lo usa
+  //                            ningún camino de la app desde v3.40; queda por compatibilidad).
+  //   expected === null      → el destino NO existía cuando se verificó: INSERT puro.
+  //                            Si otra sesión lo creó en el medio, la base devuelve 409.
+  //   expected === '<ts>'    → el destino existía con ese updated_at: PATCH condicionado
+  //                            a `updated_at=eq.<ts>`. Si otra sesión guardó en el medio,
+  //                            el PATCH no toca ninguna fila.
+  // En los dos casos de conflicto lanza un Error con `.conflict = true`, que doSaveReport
+  // convierte en el modal de concurrencia. Devuelve el updated_at nuevo (o null en legacy),
+  // para que el snapshot del form quede con la versión real recién guardada.
+  async save(report, expected) {
     const id = `${report.date}-${report.shift}`;
+    if (supabaseConfigured && expected !== undefined) {
+      const newUpdatedAt = new Date().toISOString();
+      const row = {
+        fecha: report.date,
+        turno: report.shift,
+        responsable: report.responsable || null,
+        data: report,
+        updated_at: newUpdatedAt
+      };
+      const conflictError = () => {
+        const err = new Error('El reporte fue guardado por otra sesión mientras lo editabas.');
+        err.conflict = true;
+        return err;
+      };
+      let res;
+      if (expected === null) {
+        res = await fetch(`${SUPABASE_URL}/rest/v1/reportes`, {
+          method: 'POST',
+          headers: { ...sbHeaders(), Prefer: 'return=representation' },
+          body: JSON.stringify({ id, ...row })
+        });
+        if (res.status === 409) throw conflictError();
+      } else {
+        res = await fetch(
+          `${SUPABASE_URL}/rest/v1/reportes?id=eq.${encodeURIComponent(id)}&updated_at=eq.${encodeURIComponent(expected)}`,
+          {
+            method: 'PATCH',
+            headers: { ...sbHeaders(), Prefer: 'return=representation' },
+            body: JSON.stringify(row)
+          }
+        );
+      }
+      if (!res.ok) throw new Error(`Supabase: ${res.status} ${await res.text()}`);
+      const rows = await res.json();
+      if (!Array.isArray(rows) || rows.length === 0) throw conflictError();
+      return rows[0].updated_at || newUpdatedAt;
+    }
     if (supabaseConfigured) {
       const res = await fetch(
         `${SUPABASE_URL}/rest/v1/reportes?on_conflict=id`,
@@ -2484,7 +2532,7 @@ export default function App() {
       for (const rep of sorted) {
         // Excluir el reporte actual (mismo date+shift)
         if (rep.date === reportToCheck.date && rep.shift === reportToCheck.shift) continue;
-        const match = (rep.corrective || []).find(c => c.ot === otNumber && c.state === 'Realizada');
+        const match = (rep.corrective || []).find(c => c.ot && otKey(c.ot) === otKey(otNumber) && c.state === 'Realizada');  // #80 (v3.40) — por clave canónica
         if (match) return { date: rep.date, shift: rep.shift, responsable: rep.responsable, ot: match };
       }
       return null;
@@ -2745,6 +2793,9 @@ export default function App() {
       setClosedConflicts({
         conflicts,
         reportToSave, // guardamos referencia para usar después de resolver
+        // #80 (v3.40) — versión del destino leída en esta verificación: el guardado
+        // posterior a la resolución también va condicionado a ella.
+        expectedUpdatedAt: (freshHistory.find(r => r.date === reportToSave.date && r.shift === reportToSave.shift) || {})._updatedAt || null,
       });
       return;
     }
@@ -2804,9 +2855,12 @@ export default function App() {
               })
             };
             await propagateChanges(fixedWithAudit, diffs, affectedReports, {});
-            await refresh();
+            const _afterProp = await refresh();
             setReport(fixedWithAudit);
-            setOriginalReport(JSON.parse(JSON.stringify(fixedWithAudit)));
+            // #80 (v3.40) — snapshot con el updated_at que dejó la RPC (leído en el refresh),
+            // para que el lock de #22 siga activo en el próximo guardado del admin.
+            const _propRow = (_afterProp || []).find(r => r.date === fixedWithAudit.date && r.shift === fixedWithAudit.shift);
+            setOriginalReport({ ...JSON.parse(JSON.stringify(fixedWithAudit)), _updatedAt: _propRow ? (_propRow._updatedAt || null) : null });
             setSaveMsg('✓ Reporte guardado y propagado');
             setTimeout(() => setSaveMsg(''), 3000);
             setSaving(false);
@@ -2832,9 +2886,16 @@ export default function App() {
     //   overwriteConfirmed   → 'overwrite_turno' (confirmó pisar turno con datos, #20)
     //   ninguno              → 'save_normal' (re-guardado del propio turno que ya tenía datos)
     let _histPrev = null;
+    // #80 (v3.40) — Versión esperada del destino, tomada de la MISMA lectura que el
+    // respaldo de #21: el guardado se condiciona a que la base siga en esa versión.
+    // Así el respaldo guarda exactamente lo que se pisa, y si otra sesión guardó en el
+    // medio (o freshHistory cayó al history viejo por un error de red), el guardado
+    // NO pisa: vuelve como conflicto.
+    let _expectedUpdatedAt = null;
     {
       const destId = `${reportToSave.date}-${reportToSave.shift}`;
       const prev = freshHistory.find(r => `${r.date}-${r.shift}` === destId);
+      _expectedUpdatedAt = prev ? (prev._updatedAt || null) : null;
       const prevHasData = prev && (
         (prev.corrective || []).length > 0 ||
         (prev.team || []).length > 0 ||
@@ -2850,7 +2911,7 @@ export default function App() {
       }
     }
     try {
-      await storage.save(reportToSave);
+      const newUpdatedAt = await storage.save(reportToSave, _expectedUpdatedAt);
       // BACKLOG #21 — Backup de la versión pisada. Fail-open: si el INSERT al historial
       // falla, NO revierte ni bloquea el guardado (que ya ocurrió). Solo se loguea.
       if (_histPrev) {
@@ -2864,7 +2925,11 @@ export default function App() {
       // V2.5 — Si se limpiaron entradas vacías, persistir el cambio en el state local
       // así el usuario ve el form sin las filas vacías
       if (reportToSave !== report) setReport(reportToSave);
-      setOriginalReport(JSON.parse(JSON.stringify(reportToSave)));  // V2.9 — actualizar snapshot al guardado nuevo
+      // V2.9 — actualizar snapshot al guardado nuevo.
+      // #80 (v3.40) — con el updated_at REAL recién guardado. Antes el snapshot quedaba
+      // sin _updatedAt (lock de #22 apagado para quien creó el turno) o con el viejo
+      // (falso "modificado por otra sesión" al guardar dos veces seguidas).
+      setOriginalReport({ ...JSON.parse(JSON.stringify(reportToSave)), _updatedAt: newUpdatedAt || null });
       draftStore.clear(`${reportToSave.date}-${reportToSave.shift}`);  // #7 v3.6 — guardado OK: limpiar borrador local
       // v3.16 — Limpiar marcas de error al guardar exitosamente
       setOtErrorIndices(new Set());
@@ -2872,6 +2937,14 @@ export default function App() {
       setSaveMsg('✓ Reporte guardado');
       setTimeout(() => setSaveMsg(''), 2500);
     } catch (e) {
+      // #80 (v3.40) — Conflicto detectado por la base (otra sesión guardó entre la
+      // verificación y el guardado): mismo modal que el lock de #22, sin pisar nada.
+      if (e.conflict) {
+        setSaving(false);
+        setSaveMsg('');
+        setConcurrencyConflict({ reportToSave, freshUpdatedAt: null, mineUpdatedAt: _expectedUpdatedAt });
+        return;
+      }
       setSaveMsg(`Error: ${e.message}`);
     }
     setSaving(false);
@@ -2995,9 +3068,12 @@ export default function App() {
       };
 
       await propagateChanges(fixedWithAudit, diffs, affectedReports, stateDecisions);
-      await refresh();
+      const _afterProp = await refresh();
       setReport(fixedWithAudit);
-      setOriginalReport(JSON.parse(JSON.stringify(fixedWithAudit)));
+      // #80 (v3.40) — snapshot con el updated_at que dejó la RPC (leído en el refresh),
+      // para que el lock de #22 siga activo en el próximo guardado del admin.
+      const _propRow = (_afterProp || []).find(r => r.date === fixedWithAudit.date && r.shift === fixedWithAudit.shift);
+      setOriginalReport({ ...JSON.parse(JSON.stringify(fixedWithAudit)), _updatedAt: _propRow ? (_propRow._updatedAt || null) : null });
       setSaveMsg('✓ Reporte guardado y propagado');
       setTimeout(() => setSaveMsg(''), 3000);
     } catch (e) {
@@ -3012,7 +3088,7 @@ export default function App() {
   };
   const handleConflictResolve = async (decisions) => {
     if (!closedConflicts) return;
-    const { reportToSave } = closedConflicts;
+    const { reportToSave, expectedUpdatedAt } = closedConflicts;
     setClosedConflicts(null);
 
     // Aplicar decisiones al reporte
@@ -3060,13 +3136,19 @@ export default function App() {
     setSaving(true);
     setSaveMsg('Guardando…');
     try {
-      await storage.save(fixedReport);
+      const newUpdatedAt = await storage.save(fixedReport, expectedUpdatedAt ?? null);  // #80 (v3.40) — condicionado
       await refresh();
-      setOriginalReport(JSON.parse(JSON.stringify(fixedReport)));  // V2.9 — actualizar snapshot al guardado nuevo
+      setOriginalReport({ ...JSON.parse(JSON.stringify(fixedReport)), _updatedAt: newUpdatedAt || null });  // V2.9 + #80
       draftStore.clear(`${fixedReport.date}-${fixedReport.shift}`);  // #7 v3.6 — guardado OK: limpiar borrador local
       setSaveMsg('✓ Reporte guardado');
       setTimeout(() => setSaveMsg(''), 2500);
     } catch (e) {
+      if (e.conflict) {  // #80 (v3.40) — otra sesión guardó en el medio: modal, sin pisar
+        setSaving(false);
+        setSaveMsg('');
+        setConcurrencyConflict({ reportToSave: fixedReport, freshUpdatedAt: null, mineUpdatedAt: expectedUpdatedAt ?? null });
+        return;
+      }
       setSaveMsg(`Error: ${e.message}`);
     }
     setSaving(false);
@@ -4170,6 +4252,12 @@ export default function App() {
               setSaveMsg('Recargado desde la base. Revisá los datos antes de volver a guardar.');
               setTimeout(() => setSaveMsg(''), 4000);
             }
+          }}
+          onCancel={() => {
+            // #80 (v3.40) — Cerrar sin hacer nada: no se guarda ni se recarga.
+            setConcurrencyConflict(null);
+            setSaveMsg('No se guardó. Tus cambios siguen en pantalla.');
+            setTimeout(() => setSaveMsg(''), 4000);
           }}
           onOverwrite={() => {
             // Acción destructiva: pisar igual. Reintenta con el flag de concurrencia confirmada.
@@ -6709,11 +6797,8 @@ function OverwriteConfirmDialog({ date, shift, existingN, onConfirm, onCancel })
 // se informa para que el usuario decida con contexto.
 // ═══════════════════════════════════════════════════════════════════
 function DraftRecoveryDialog({ date, shift, savedAt, serverUpdatedAt, onRecover, onDiscard }) {
-  useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape') onDiscard(); };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [onDiscard]);
+  // #80 (v3.40) — Sin atajo de Esc ni clic en el fondo: descartar el borrador es
+  // irreversible (draftStore.clear), así que solo se hace con el botón explícito.
 
   const fmt = (iso) => {
     if (!iso) return null;
@@ -6728,8 +6813,7 @@ function DraftRecoveryDialog({ date, shift, savedAt, serverUpdatedAt, onRecover,
   const serverStr = fmt(serverUpdatedAt);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm"
-         onClick={onDiscard}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
       <div className="bg-white rounded-xl shadow-2xl max-w-md w-full p-5"
            onClick={(e) => e.stopPropagation()}>
         <div className="flex items-start gap-3 mb-4">
@@ -6777,16 +6861,19 @@ function DraftRecoveryDialog({ date, shift, savedAt, serverUpdatedAt, onRecover,
 // Default visual = acción segura (Descartar y recargar). Sobreescribir queda
 // como acción secundaria y consciente.
 // ═══════════════════════════════════════════════════════════════════
-function ConcurrencyConflictDialog({ date, shift, onDiscard, onOverwrite }) {
+function ConcurrencyConflictDialog({ date, shift, onDiscard, onOverwrite, onCancel }) {
+  // #80 (v3.40) — Esc y clic en el fondo CANCELAN (cierran sin guardar ni recargar,
+  // el form queda como estaba). Antes ejecutaban "Descartar y recargar", que tira
+  // todo lo cargado en pantalla: un clic fuera del modal borraba el trabajo.
   useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape') onDiscard(); };
+    const onKey = (e) => { if (e.key === 'Escape') onCancel(); };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [onDiscard]);
+  }, [onCancel]);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm"
-         onClick={onDiscard}>
+         onClick={onCancel}>
       <div className="bg-white rounded-xl shadow-2xl max-w-md w-full p-5"
            onClick={(e) => e.stopPropagation()}>
         <div className="flex items-start gap-3 mb-4">
@@ -7440,7 +7527,11 @@ function FormView({ report, setReport, onSave, saveMsg, setSaveMsg, saving, hist
     const latestByOT = new Map();   // ot# -> { ot, lastSeenSortKey }
     upTo.forEach(r => (r.corrective || []).forEach(c => {
       if (c.ot) {
-        latestByOT.set(c.ot, {
+        // #80 (v3.40) — clave canónica (otKey), la misma de dedupCorrective y de la
+        // regla 6: "RO-3255" y "RO-03255" son la misma OT. Con clave cruda, una
+        // versión vieja del número podía quedar abierta para siempre (OT zombi).
+        // Medido 2026-11-30: 0 casos hoy en la base, así que no cambia nada visible.
+        latestByOT.set(otKey(c.ot), {
           ot: c,
           lastSeenSortKey: r.date + shiftOrder(r.shift)
         });
