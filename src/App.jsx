@@ -36,7 +36,7 @@ const supabaseConfigured =
 // ═══════════════════════════════════════════════════════════════════
 // VERSION
 // ═══════════════════════════════════════════════════════════════════
-const APP_VERSION = 'v3.41';
+const APP_VERSION = 'v3.42';
 
 // ═══════════════════════════════════════════════════════════════════
 // PWA / RESPONSIVE HELPERS (PR-1)
@@ -670,6 +670,7 @@ const EXTRAS_MOTIVO_CATEGORIAS = [
   'Cubrir licencia médica',
   'Cubrir vacante',
   'Cubrir feriado',
+  'Domingo TN',   // #83 (v3.42) — hora 23–24 del domingo en turno noche
   'Trabajos específicos',
   'Finalización de trabajos en curso'
   // 'Otros' se eliminó (v3.30): quedó reemplazado por "Trabajos específicos".
@@ -695,6 +696,32 @@ const EXTRAS_MOTIVOS_REACTIVOS = [
   'Finalización de trabajos en curso'
 ];
 const extrasEsReactivo = (cat) => EXTRAS_MOTIVOS_REACTIVOS.includes(cat);
+
+// Motivos ESTRUCTURALES (#83, v3.42): horas que salen de la grilla de turnos,
+// no de una decisión. Caso único hoy: "Domingo TN" — la hora 23:00–24:00 del
+// domingo para quien entra al turno noche, que RRHH liquida aparte (criterio
+// de RRHH/convenio, no verificado contra normativa). No es planificada ni
+// reactiva: no tiene sentido medir cuánto se tarda en aprobar algo que fija la
+// grilla, así que queda AFUERA de las métricas de proceso del dashboard.
+// Sí suma en horas, ranking, acumulado y "Horas por motivo" (ahí con su propia
+// fila, que es justamente para lo que se separó).
+const EXTRAS_MOTIVOS_ESTRUCTURALES = ['Domingo TN'];
+const extrasEsEstructural = (cat) => EXTRAS_MOTIVOS_ESTRUCTURALES.includes(cat);
+
+// Validación dura de "Domingo TN" (#83): fecha domingo, inicio 23:00 o 23:30
+// (23:30 = entró después de las 23), fin 00:00. Sin esto la categoría se usa
+// de comodín y la estadística deja de significar "domingos del turno noche".
+// `fecha` es 'YYYY-MM-DD'; se parsea a mediodía local para no correr de día.
+const extrasErrorDomingoTN = (fecha, horaInicio, horaFin) => {
+  const d = new Date(`${fecha}T12:00:00`);
+  if (Number.isNaN(d.getTime()) || d.getDay() !== 0) {
+    return '"Domingo TN" solo aplica a una fecha domingo (día en que entra el turno noche).';
+  }
+  if (!['23:00', '23:30'].includes(horaInicio) || horaFin !== '00:00') {
+    return '"Domingo TN" es la hora de 23:00 a 24:00 (o 23:30 a 24:00 si entró después de las 23). Inicio 23:00 o 23:30, fin 00:00.';
+  }
+  return null;
+};
 
 // ── Detección de solapamiento (#54) ────────────────────────────────
 // Una misma persona puede tener varios extras el mismo día y eso es legítimo
@@ -5299,8 +5326,12 @@ function ExtrasDashboard({ soloPersonas }) {
   // autoaprueban, `resuelto_at` se sella en el cliente ANTES de que el insert
   // ponga su `created_at`, y la diferencia da NEGATIVA. Se cortan en cero: un
   // tiempo negativo no es un dato, es un artefacto del orden de sellado.
+  //
+  // Las ESTRUCTURALES (#83, "Domingo TN") quedan afuera de todo el bloque:
+  // las fija la grilla, no hay decisión cuyo tiempo o tasa medir.
   const proceso = useMemo(() => {
-    const resueltas = vivas.filter(r => r.estado === 'aprobada' || r.estado === 'rechazada');
+    const resueltas = vivas.filter(r => (r.estado === 'aprobada' || r.estado === 'rechazada')
+      && !extrasEsEstructural(r.motivo_categoria));
     const conTiempo = resueltas.filter(r => r.created_at && r.resuelto_at);
     const horasDe = (r) => Math.max(0,
       (new Date(r.resuelto_at) - new Date(r.created_at)) / 3600000);
@@ -5535,6 +5566,10 @@ function ExtrasDashboard({ soloPersonas }) {
                         {extrasEsReactivo(m.motivo) && (
                           <span className="ml-1.5 text-[9px] px-1 py-0.5 bg-indigo-100 text-indigo-700 rounded font-bold"
                                 title="Se ejecuta antes de la aprobación">reactivo</span>
+                        )}
+                        {extrasEsEstructural(m.motivo) && (
+                          <span className="ml-1.5 text-[9px] px-1 py-0.5 bg-slate-200 text-slate-700 rounded font-bold"
+                                title="Sale de la grilla de turnos; fuera de las métricas de proceso">estructural</span>
                         )}
                       </td>
                       <td className="py-2 pr-3 num text-right font-semibold text-emerald-700">{formatHoras(m.aprobadas)}</td>
@@ -5981,6 +6016,10 @@ function ExtrasView({ sesion, extras, extrasLoading, extrasError, onAdd, onUpdat
     if (extrasRequiereDetalle(motivoCat) && !motivo.trim()) {
       setMsg(`Error: "${motivoCat}" necesita que detalles el trabajo.`);
       return;
+    }
+    if (motivoCat === 'Domingo TN') {
+      const errDom = extrasErrorDomingoTN(fecha, horaInicio, horaFin);
+      if (errDom) { setMsg(`Error: ${errDom}`); return; }
     }
 
     // Aviso blando de solapamiento (#54): no bloquea, pide un segundo click.
@@ -6434,6 +6473,12 @@ function ExtrasView({ sesion, extras, extrasLoading, extrasError, onAdd, onUpdat
           <p className="text-[11px] text-slate-500 mt-3 leading-relaxed">
             Este motivo se registra normalmente <strong>después</strong> de hecho el trabajo. La aprobación queda como
             acto administrativo posterior, y el dashboard lo cuenta aparte de los motivos planificados.
+          </p>
+        )}
+        {extrasEsEstructural(motivoCat) && (
+          <p className="text-[11px] text-slate-500 mt-3 leading-relaxed">
+            Hora del <strong>domingo de 23:00 a 24:00</strong> de quien entra al turno noche (23:30 a 24:00 si entró
+            después de las 23). La fecha es la del <strong>domingo</strong>. No entra en las métricas de proceso del dashboard.
           </p>
         )}
 
